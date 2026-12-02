@@ -71,6 +71,18 @@ static uint16_t read_hex_file(const char *filename)
     return std::stoul(str, NULL, 16);
 }
 
+// GPIO line number from a device argument, e.g. "reset_gpio=25", so that
+// boards with the same SX1255 interface but different wiring can be used.
+static __u32 gpio_arg(const SoapySDR::Kwargs &args, const char *key, __u32 default_pin)
+{
+    auto it = args.find(key);
+    if (it == args.end())
+        return default_pin;
+    __u32 pin = (__u32)std::stoul(it->second);
+    SoapySDR_logf(SOAPY_SDR_INFO, "Using GPIO %u for %s", pin, key);
+    return pin;
+}
+
 struct hat_info {
     uint16_t product_id;
     uint16_t product_ver;
@@ -677,19 +689,19 @@ public:
 
         gpio("/dev/gpiochip0"),
         gpio_reset(gpio,
-            5,
+            gpio_arg(args, "reset_gpio", 5),
             "SX reset",
             GPIO_V2_LINE_FLAG_OUTPUT | GPIO_V2_LINE_FLAG_OPEN_SOURCE,
             0
         ),
         gpio_rx(gpio,
-            hat_info.product_ver == 0x0100 ? 13 : 23,
+            gpio_arg(args, "rx_gpio", hat_info.product_ver == 0x0100 ? 13 : 23),
             "SX RX",
             GPIO_V2_LINE_FLAG_OUTPUT,
             1
         ),
         gpio_tx(gpio,
-            hat_info.product_ver == 0x0100 ? 12 : 22,
+            gpio_arg(args, "tx_gpio", hat_info.product_ver == 0x0100 ? 12 : 22),
             "SX TX",
             GPIO_V2_LINE_FLAG_OUTPUT,
             1
