@@ -146,7 +146,15 @@ static unsigned get_unsigned_arg(
     return (unsigned)value;
 }
 
-static bool file_contains(const char *filename, const std::string &needle)
+// Root of the device tree as Linux shows it. SOAPY_SX_DT_ROOT overrides it,
+// so board detection can be tested against a fake tree without hardware.
+static std::string dt_path(const std::string &relative)
+{
+    const char *root = getenv("SOAPY_SX_DT_ROOT");
+    return std::string(root && *root ? root : "/proc/device-tree") + "/" + relative;
+}
+
+static bool file_contains(const std::string &filename, const std::string &needle)
 {
     std::ifstream file(filename, std::ios::binary);
     if (!file)
@@ -160,7 +168,7 @@ static bool file_contains(const char *filename, const std::string &needle)
 static bool m17_overlay_is_loaded(void)
 {
     return file_contains(
-        "/proc/device-tree/m17-sx1255-hat/compatible",
+        dt_path("m17-sx1255-hat/compatible"),
         "m17-project,sx1255-hat");
 }
 
@@ -173,7 +181,7 @@ static bool m17_overlay_is_loaded(void)
 static std::string dt_wiring_dir(void)
 {
     const char *dir = getenv("SOAPY_SX_WIRING_DIR");
-    return dir && *dir ? dir : "/proc/device-tree/sx1255-hat-wiring";
+    return dir && *dir ? std::string(dir) : dt_path("sx1255-hat-wiring");
 }
 
 static const char *const wiring_keys[] = {
@@ -434,16 +442,16 @@ static struct hat_info read_hat_info(bool verbose)
     // Default assumption if ID cannot be read
     struct hat_info info = { soapysx::SX1255_PRODUCT_ID, 0x0101, false, "", "" };
     try {
-        info.product_id  = read_hex_file("/proc/device-tree/hat/product_id");
-        info.product_ver = read_hex_file("/proc/device-tree/hat/product_ver");
+        info.product_id  = read_hex_file(dt_path("hat/product_id").c_str());
+        info.product_ver = read_hex_file(dt_path("hat/product_ver").c_str());
         info.read_success = true;
     } catch(std::exception &e) {
         return info;
     }
     std::string value;
-    if (read_dt_string("/proc/device-tree/hat/vendor", value))
+    if (read_dt_string(dt_path("hat/vendor"), value))
         info.vendor = soapysx::dt_string(value);
-    if (read_dt_string("/proc/device-tree/hat/product", value))
+    if (read_dt_string(dt_path("hat/product"), value))
         info.product = soapysx::dt_string(value);
     if (!verbose)
         return info;

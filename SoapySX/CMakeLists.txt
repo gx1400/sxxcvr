@@ -66,7 +66,14 @@ add_custom_command(
 ########################################################################
 # Unit tests (no hardware, no SoapySDR): ctest --test-dir <build>
 ########################################################################
+option(SOAPYSX_WERROR "Treat compiler warnings in SoapySX as errors" OFF)
+set(SOAPYSX_WARNINGS -Wall -Wextra)
+if (SOAPYSX_WERROR)
+    list(APPEND SOAPYSX_WARNINGS -Werror)
+endif ()
+
 add_executable(test_board_detect test/test_board_detect.cpp)
+target_compile_options(test_board_detect PRIVATE ${SOAPYSX_WARNINGS})
 add_test(NAME board_detect COMMAND test_board_detect)
 
 ########################################################################
@@ -85,6 +92,18 @@ SOAPY_SDR_MODULE_UTIL(
     SOURCES ${MY_SOURCE_FILES} ${VERSION_SOURCE_FILE}
     LIBRARIES ${MY_DEVICE_LIBRARIES}
 )
+target_compile_options(SXSupport PRIVATE ${SOAPYSX_WARNINGS})
+
+# End-to-end detection against fake device trees (needs SoapySDRUtil).
+find_package(Python3 COMPONENTS Interpreter)
+find_program(SOAPYSDRUTIL SoapySDRUtil)
+if (Python3_FOUND AND SOAPYSDRUTIL)
+    add_test(NAME find_board
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test/test_find_board.py
+                $<TARGET_FILE:SXSupport> ${SOAPYSDRUTIL})
+else ()
+    message(STATUS "SoapySDRUtil or Python 3 not found: skipping the find_board test")
+endif ()
 
 ########################################################################
 # Other files to install
