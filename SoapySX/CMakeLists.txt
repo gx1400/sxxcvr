@@ -64,6 +64,12 @@ add_custom_command(
 )
 
 ########################################################################
+# Unit tests (no hardware, no SoapySDR): ctest --test-dir <build>
+########################################################################
+add_executable(test_board_detect test/test_board_detect.cpp)
+add_test(NAME board_detect COMMAND test_board_detect)
+
+########################################################################
 # build the module
 ########################################################################
 find_package(SoapySDR CONFIG)

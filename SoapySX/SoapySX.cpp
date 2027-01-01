@@ -28,6 +28,8 @@
 #include <alsa/asoundlib.h>
 #include <alsa/control.h>
 
+#include "board_detect.hpp"
+
 extern const char *SoapySX_tag;
 extern const char *SoapySX_commit;
 
@@ -80,7 +82,21 @@ struct hat_info {
     uint16_t product_id;
     uint16_t product_ver;
     bool read_success;
+    // Vendor and product strings; empty if there is no EEPROM data.
+    std::string vendor;
+    std::string product;
 };
+
+static soapysx::HatId to_hat_id(const struct hat_info &hat)
+{
+    soapysx::HatId id;
+    id.present = hat.read_success;
+    id.vendor = hat.vendor;
+    id.product = hat.product;
+    id.product_id = hat.read_success ? hat.product_id : 0;
+    id.product_ver = hat.read_success ? hat.product_ver : 0;
+    return id;
+}
 
 struct board_config {
     std::string name;
@@ -275,13 +291,41 @@ static void resolve_gpio_arg(
     offset = get_unsigned_arg(args, key, offset);
 }
 
+// List the PCM devices of an ALSA card and the directions each supports.
+// Empty if the card can't be opened.
+static std::vector<soapysx::PcmDevice> list_pcm_devices(const std::string &card)
+{
+    std::vector<soapysx::PcmDevice> devices;
+    snd_ctl_t *ctl = NULL;
+    if (snd_ctl_open(&ctl, ("hw:CARD=" + card).c_str(), 0) < 0)
+        return devices;
+    snd_pcm_info_t *info;
+    snd_pcm_info_alloca(&info);
+    int device = -1;
+    while (snd_ctl_pcm_next_device(ctl, &device) == 0 && device >= 0) {
+        soapysx::PcmDevice d{device, false, false};
+        snd_pcm_info_set_device(info, device);
+        snd_pcm_info_set_subdevice(info, 0);
+        snd_pcm_info_set_stream(info, SND_PCM_STREAM_CAPTURE);
+        d.capture = snd_ctl_pcm_info(ctl, info) == 0;
+        snd_pcm_info_set_stream(info, SND_PCM_STREAM_PLAYBACK);
+        d.playback = snd_ctl_pcm_info(ctl, info) == 0;
+        devices.push_back(d);
+    }
+    snd_ctl_close(ctl);
+    return devices;
+}
+
 static struct board_config resolve_board_config(
     const SoapySDR::Kwargs &args,
     const struct hat_info &hat)
 {
-    std::string board = get_arg(args, "board", "auto");
-    if (board == "auto")
-        board = m17_overlay_is_loaded() ? "m17" : "sxceiver";
+    const soapysx::HatId hat_id = to_hat_id(hat);
+    const std::string board = soapysx::choose_board(
+        get_arg(args, "board", "auto"), hat_id, m17_overlay_is_loaded());
+    const std::string mismatch = soapysx::board_mismatch_warning(board, hat_id);
+    if (!mismatch.empty())
+        SoapySDR_logf(SOAPY_SDR_WARNING, "%s", mismatch.c_str());
 
     struct board_config config;
     if (board == "m17" || board == "m17-hat") {
@@ -336,9 +380,24 @@ static struct board_config resolve_board_config(
     config.tx_gpiochip_path = gpiochip_device_path(
         get_arg(args, "tx_gpiochip", config.gpiochip_path));
     const auto alsa_card = args.find("alsa_card");
+    const std::string card = alsa_card != args.end() ? alsa_card->second : "SX1255";
     if (alsa_card != args.end()) {
-        config.alsa_rx_path = "hw:CARD=" + alsa_card->second + ",DEV=1";
-        config.alsa_tx_path = "hw:CARD=" + alsa_card->second + ",DEV=0";
+        config.alsa_rx_path = "hw:CARD=" + card + ",DEV=1";
+        config.alsa_tx_path = "hw:CARD=" + card + ",DEV=0";
+    }
+    // The overlays number the capture and playback devices differently
+    // (sx1255-hat from the HAT EEPROM: capture 0; sx1255_m17_raspberrypi and
+    // the SXceiver overlay: capture 1), so pick them by direction when the
+    // card can be queried. The fixed numbers above are the fallback.
+    if (args.count("alsa_rx") == 0 || args.count("alsa_tx") == 0) {
+        const auto picked = soapysx::pick_pcm_devices(list_pcm_devices(card));
+        if (picked) {
+            config.alsa_rx_path = "hw:CARD=" + card + ",DEV=" + std::to_string(picked->first);
+            config.alsa_tx_path = "hw:CARD=" + card + ",DEV=" + std::to_string(picked->second);
+        } else {
+            SoapySDR_logf(SOAPY_SDR_DEBUG, "Could not query ALSA card %s; using the %s profile's device numbers",
+                card.c_str(), config.name.c_str());
+        }
     }
     config.alsa_rx_path = get_arg(args, "alsa_rx", config.alsa_rx_path);
     config.alsa_tx_path = get_arg(args, "alsa_tx", config.alsa_tx_path);
@@ -368,26 +427,34 @@ static struct board_config resolve_board_config(
     return config;
 }
 
-static struct hat_info read_hat_info(bool warn_if_missing)
+// Read the HAT ID EEPROM data the firmware put in the device tree.
+// With verbose, log what was found and warn about an unknown product ID.
+static struct hat_info read_hat_info(bool verbose)
 {
-    const uint16_t product_id_expected = 0x1255;
     // Default assumption if ID cannot be read
-    struct hat_info info = { product_id_expected, 0x0101, false };
+    struct hat_info info = { soapysx::SX1255_PRODUCT_ID, 0x0101, false, "", "" };
     try {
         info.product_id  = read_hex_file("/proc/device-tree/hat/product_id");
         info.product_ver = read_hex_file("/proc/device-tree/hat/product_ver");
         info.read_success = true;
+    } catch(std::exception &e) {
+        return info;
+    }
+    std::string value;
+    if (read_dt_string("/proc/device-tree/hat/vendor", value))
+        info.vendor = soapysx::dt_string(value);
+    if (read_dt_string("/proc/device-tree/hat/product", value))
+        info.product = soapysx::dt_string(value);
+    if (!verbose)
+        return info;
+    if (soapysx::hat_is_m17(to_hat_id(info)))
+        SoapySDR_logf(SOAPY_SDR_INFO, "HAT: %s, %s (product_id 0x%04x, product_ver 0x%04x)",
+            info.vendor.c_str(), info.product.c_str(), info.product_id, info.product_ver);
+    else
         SoapySDR_logf(SOAPY_SDR_INFO, "Hardware version %d.%d",
             info.product_ver >> 8, info.product_ver & 0xFF);
-    } catch(std::exception &e) {
-        if (warn_if_missing) {
-            SoapySDR_logf(SOAPY_SDR_WARNING, "Could not read HAT ID. Assuming hardware version %d.%d",
-                info.product_ver >> 8, info.product_ver & 0xFF);
-        }
-    }
-    if (info.product_id != product_id_expected) {
+    if (info.product_id != soapysx::SX1255_PRODUCT_ID && info.product_id != soapysx::M17_PRODUCT_ID)
         SoapySDR_logf(SOAPY_SDR_WARNING, "Unexpected product ID 0x%04x. Are you sure the correct HAT is connected?", info.product_id);
-    }
     return info;
 }
 
@@ -1951,6 +2018,10 @@ public:
         args["spi"] = board.spi_path;
         args["alsa_rx"] = board.alsa_rx_path;
         args["alsa_tx"] = board.alsa_tx_path;
+        if (!hat_info.vendor.empty())
+            args["hat_vendor"] = hat_info.vendor;
+        if (!hat_info.product.empty())
+            args["hat_product"] = hat_info.product;
         if (hat_info.read_success) {
             args["hardware_version"] = std::to_string(hat_info.product_ver >> 8)
                                + "." + std::to_string(hat_info.product_ver & 0xFF);
@@ -2006,14 +2077,17 @@ static SoapySDR::KwargsList findDevice(const SoapySDR::Kwargs &user_args)
     // TODO: check whether a device is actually found
 
     SoapySDR::Kwargs device;
-    const bool auto_m17 = get_arg(args, "board", "auto") == "auto"
-                       && m17_overlay_is_loaded();
-    const std::string board = auto_m17 ? "m17" : get_arg(args, "board", "auto");
-    device["label"] = board == "m17" || board == "m17-hat"
+    const std::string requested = get_arg(args, "board", "auto");
+    const std::string board = soapysx::choose_board(
+        requested, to_hat_id(read_hat_info(false)), m17_overlay_is_loaded());
+    device["label"] = soapysx::board_is_m17(board)
                     ? "SX1255 (M17 HAT)"
                     : "sx";
     device["driver"] = "sx";
-    if (board != "auto")
+    // Report a board found by auto-detection as well, so the discovery
+    // result opens the same profile. Plain "sxceiver" stays implicit, as
+    // before, so existing discovery strings don't change.
+    if (requested != "auto" || soapysx::board_is_m17(board))
         device["board"] = board;
 
     // Discovery results are passed to makeDevice by SoapySDR. Preserve
@@ -2040,11 +2114,15 @@ static SoapySDR::Device *makeDevice(const SoapySDR::Kwargs &user_args)
     const SoapySDR::Kwargs args = apply_dt_wiring(user_args);
     if (has_wiring)
         SoapySDR::logf(SOAPY_SDR_INFO, "Using SX1255 HAT wiring from %s", dt_wiring_dir().c_str());
-    const std::string board = get_arg(args, "board", "auto");
-    const bool is_m17 = board == "m17" || board == "m17-hat"
-                     || (board == "auto" && m17_overlay_is_loaded());
-    // Boards described by a wiring node have no HAT EEPROM to read.
-    return new SoapySX(args, read_hat_info(!is_m17 && !has_wiring));
+    const struct hat_info hat = read_hat_info(true);
+    const std::string board = soapysx::choose_board(
+        get_arg(args, "board", "auto"), to_hat_id(hat), m17_overlay_is_loaded());
+    // The SXceiver profile needs the EEPROM's hardware version. M17 HATs and
+    // boards described by a wiring node don't, so don't warn for them.
+    if (!hat.read_success && !soapysx::board_is_m17(board) && !has_wiring)
+        SoapySDR_logf(SOAPY_SDR_WARNING, "Could not read HAT ID. Assuming hardware version %d.%d",
+            hat.product_ver >> 8, hat.product_ver & 0xFF);
+    return new SoapySX(args, hat);
 }
 
 /***********************************************************************
