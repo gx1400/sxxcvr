@@ -1012,11 +1012,16 @@ private:
 
     // Set TX enable (RegMode bit 2) and PA driver enable (bit 3) from the TX
     // stream state and the TX antenna setting. Caller must hold reg_mutex.
+    // TX antenna NONE turns the whole TX chain off, not just the PA driver:
+    // with only the driver off, the mixer still leaks a weak carrier at the
+    // TX frequency, and hosts such as MMDVM-Multi keep a TX stream open all
+    // the time. The TX stream keeps running (the I2S clock comes from the
+    // chip's reference, not the TX chain), so samples are simply not sent.
     void apply_tx_state(void)
     {
-        const bool tx_on = alsa_tx.activated;
+        const bool tx_on = alsa_tx.activated && tx_pa_wanted;
         set_register_bits(0x00, 2, 1, tx_on ? 1 : 0);
-        set_register_bits(0x00, 3, 1, (tx_on && tx_pa_wanted) ? 1 : 0);
+        set_register_bits(0x00, 3, 1, tx_on ? 1 : 0);
         write_registers_to_chip(0x00, 1);
     }
 
